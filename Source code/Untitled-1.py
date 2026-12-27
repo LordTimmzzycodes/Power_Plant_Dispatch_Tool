@@ -1,69 +1,115 @@
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 
-# --- Keep your wind function, it's OK for 16.6 MW ---
-def simulate_wind_cf(timestamps, avg_cf=0.19):
-    day_of_year = timestamps.dayofyear.to_numpy()
-    seasonal = 1.0 + 0.35 * np.cos(2 * np.pi * (day_of_year - 15) / 365.0)
-    rng = np.random.default_rng(seed=101)
-    raw_noise = rng.gamma(shape=2.0, scale=0.5, size=len(timestamps))
-    weather_front = pd.Series(raw_noise).rolling(window=12, center=True, min_periods=1).mean().to_numpy()
-    cf = weather_front * seasonal
-    cf = cf * (avg_cf / cf.mean())
-    return np.clip(cf, 0.0, 0.95)
+# 1. Load your sorted Merit Order fleet and real 2023 residual load
+fleet = pd.read_csv("cologne_fleet_merit_order.csv")
+df = pd.read_csv("cologne_residual_both_systems.csv", index_col=0, parse_dates=True)
 
-def build_renewable_generation(timestamps):
-    # REAL Cologne 2023 capacities - MaStR
-    cap_res_pv, avail_res_pv = 140.0, 0.96
-    cap_sol_park, avail_sol_park = 60.0, 0.98
-    cap_wind, avail_wind = 16.6, 0.97  # <-- was 350, now real
+residual = df["residual_real"].clip(lower=0).to_numpy()
+surplus = (-df["residual_real"].clip(upper=0)).to_numpy()
+remaining = residual.copy()
 
-    # REAL solar CF from PVGIS, not random clouds
-    df_solar = pd.read_csv("cologne_solar_2023.csv", index_col=0, parse_dates=True)
-    # Align to timestamps - PVGIS file we made has same index
-    cf_sol_park = df_solar.loc[timestamps, "capacity_factor"].values
-    cf_res_pv = cf_sol_park * 0.92
-    cf_wind = simulate_wind_cf(timestamps, avg_cf=0.19)
+# 2. Hour-by-hour Merit Order dispatch (cheapest -> most expensive)
+system_price = np.zeros(len(df))
+total_cost_eur = 0.0
+summary_rows = []
+plant_names = fleet["name"].tolist()
 
-    df_re = pd.DataFrame({
-        "res_pv_mw": cap_res_pv * cf_res_pv * avail_res_pv,
-        "solar_park_mw": cap_sol_park * cf_sol_park * avail_sol_park,
-        "wind_mw": cap_wind * cf_wind * avail_wind,
-    }, index=timestamps)
-    df_re["total_re_mw"] = df_re.sum(axis=1)
-    return df_re
+for _, row in fleet.iterrows():
+    name = row["name"]
+    cap = row["capacity_mw"]
+    mc = row["marginal_cost"]
 
-if __name__ == "__main__":
-    # Use the file we already made, not cologne_demand_2023.csv
-    df_demand = pd.read_csv("cologne_demand_both_methods.csv", index_col=0, parse_dates=True)
-    df_demand = df_demand.rename(columns={"demand_direct": "demand_mw"})
+    gen_mw = np.minimum(remaining, cap)
+    df[name] = gen_mw
+    remaining = remaining - gen_mw
 
-    df_re = build_renewable_generation(df_demand.index)
-    df = pd.concat([df_demand[["demand_mw"]], df_re], axis=1)
-    df["residual_mw"] = df["demand_mw"] - df["total_re_mw"]
-    df.to_csv("cologne_energy_2023.csv")
+    # System marginal price = marginal cost of the last plant active this hour
+    system_price = np.where(gen_mw > 0.01, mc, system_price)
 
-    print("=== ANNUAL RENEWABLE GENERATION SUMMARY ===")
-    print(f"Residential PV:  {df['res_pv_mw'].sum()/1000:.1f} GWh")
-    print(f"Solar Parks:     {df['solar_park_mw'].sum()/1000:.1f} GWh")
-    print(f"Onshore Wind:    {df['wind_mw'].sum()/1000:.1f} GWh  (small, because Cologne has almost no wind)")
-    print(f"Total Renewables:{df['total_re_mw'].sum()/1000:.1f} GWh")
-    print(f"Total Demand:    {df['demand_mw'].sum()/1000:.1f} GWh")
-    print(f"RE Share:        {df['total_re_mw'].sum()/df['demand_mw'].sum()*100:.1f}%")
-    print(f"Max Residual:    {df['residual_mw'].max():.1f} MW")
-    print(f"Min Residual:    {df['residual_mw'].min():.1f} MW")
+    energy_mwh = gen_mw.sum()
+    plant_cost = energy_mwh * mc
+    total_cost_eur += plant_cost
 
-    # Your Plot 1 - keep it exactly, it's perfect for report
-    week = df.loc["2023-06-12":"2023-06-18"]
-    plt.figure(figsize=(10, 4.5))
-    plt.plot(week.index, week["demand_mw"], label="Demand (MW)", color="black", linewidth=2)
-    plt.stackplot(week.index, week["wind_mw"], week["solar_park_mw"], week["res_pv_mw"],
-                  labels=["Wind", "Solar Parks", "Residential PV"], alpha=0.75)
-    plt.plot(week.index, week["residual_mw"], label="Residual Load (MW)", color="red", linestyle="--")
-    plt.title("Cologne Supply Area — Sample Summer Week (Demand, Renewables & Residual Load)")
-    plt.ylabel("Power (MW)")
-    plt.legend(loc="upper left")
-    plt.grid(True, alpha=0.4)
-    plt.tight_layout()
-    plt.show()
+    summary_rows.append(
+        {
+            "plant": name,
+            "capacity_mw": cap,
+            "marginal_cost_eur_mwh": mc,
+            "energy_gwh": energy_mwh / 1000.0,
+            "full_load_h": energy_mwh / cap,
+            "hours_on": int((gen_mw > 0.01).sum()),
+            "cost_mio_eur": plant_cost / 1e6,
+        }
+    )
+
+df["unmet_mw"] = remaining
+df["system_price_eur_mwh"] = system_price
+
+# 3. Print annual dispatch summary
+summary = pd.DataFrame(summary_rows)
+print("=== STEP 3: 8,760-HOUR DISPATCH SUMMARY (2023, REAL SYSTEM) ===")
+print(f"Total residual energy: {residual.sum() / 1000:.1f} GWh")
+print(f"Peak residual load:    {residual.max():.1f} MW")
+print(f"Unmet energy:          {df['unmet_mw'].sum():.2f} MWh  (should be 0.00!)")
+print(f"Surplus energy:        {surplus.sum():.2f} MWh")
+print(f"Total variable cost:   {total_cost_eur / 1e6:.1f} Mio EUR")
+print(f"Avg residual cost:     {total_cost_eur / residual.sum():.2f} EUR/MWh")
+print(
+    f"Mean system price:     {df['system_price_eur_mwh'].mean():.2f} EUR/MWh "
+    f"(min {df['system_price_eur_mwh'].min():.1f}, max {df['system_price_eur_mwh'].max():.1f})"
+)
+print()
+print(summary.round(2).to_string(index=False))
+
+summary.to_csv("dispatch_summary_2023.csv", index=False)
+df.to_csv("dispatch_hourly_2023.csv")
+
+# 4. Plot 1: Merit Order Step Curve with Mean & Peak Residual Load
+plt.figure(figsize=(10, 5))
+x_start = 0.0
+for _, row in fleet.iterrows():
+    plt.bar(
+        x=x_start,
+        height=row["marginal_cost"],
+        width=row["capacity_mw"],
+        align="edge",
+        edgecolor="black",
+        label=f"{row['name']} (€{row['marginal_cost']:.1f}/MWh)",
+    )
+    x_start += row["capacity_mw"]
+
+plt.axvline(residual.mean(), color="red", linestyle="--", linewidth=1.6, label=f"Mean residual ({residual.mean():.1f} MW)")
+plt.axvline(residual.max(), color="darkred", linestyle=":", linewidth=1.8, label=f"Peak residual ({residual.max():.1f} MW)")
+plt.title("Cologne Supply Area — RheinEnergie Merit Order Curve (2023, CO₂ = €83.25/t)")
+plt.xlabel("Cumulative Installed Capacity (MW)")
+plt.ylabel("Short-Run Marginal Cost (€/MWh)")
+plt.xlim(0, fleet["capacity_mw"].sum())
+plt.grid(True, axis="y", alpha=0.3)
+plt.legend(loc="upper left", fontsize=8.5, ncol=2)
+plt.tight_layout()
+plt.savefig("merit_order_cologne_2023.png", dpi=300)
+
+# 5. Plot 2: Winter & Summer Dispatch Weeks
+fig, axes = plt.subplots(2, 1, figsize=(11, 7.5), constrained_layout=True)
+fig.suptitle("Cologne 2023: Hourly Dispatch by Power Plant (Real System)", fontweight="bold", fontsize=13)
+
+for ax, start, end, title in [
+    (axes[0], "2023-01-02", "2023-01-08 23:00", "(a) Winter Week: Jan 2–8, 2023"),
+    (axes[1], "2023-06-12", "2023-06-18 23:00", "(b) Summer Week: Jun 12–18, 2023"),
+]:
+    week = df.loc[start:end]
+    ax.stackplot(week.index, [week[p] for p in plant_names], labels=plant_names, alpha=0.85)
+    ax.plot(week.index, week["residual_real"], color="black", linewidth=1.3, linestyle="--", label="Residual Load")
+    ax.set_title(title, loc="left")
+    ax.set_ylabel("Power (MW)")
+    ax.set_ylim(0, 1000)
+    ax.grid(True, alpha=0.3)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+    ax.xaxis.set_major_locator(mdates.DayLocator())
+    ax.legend(loc="upper right", ncol=4, fontsize=8)
+
+fig.savefig("dispatch_weeks_2023.png", dpi=300, bbox_inches="tight")
+plt.show()

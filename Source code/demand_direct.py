@@ -33,7 +33,7 @@ if __name__ == "__main__":
     print("No normalization needed - total is exact by construction")
 
     # --- Plot 1: Winter week - EXACT same code as factor method ---
-    sample_week = df_demand.loc["2023-06-02":"2023-06-08"]
+    sample_week = df_demand.loc["2023-01-02":"2023-01-08"]
     plt.figure(figsize=(10, 4))
     plt.plot(sample_week.index, sample_week["demand_mw"], linewidth=1.8)
     plt.title("Cologne Hourly Demand - Direct Method - Sample Winter Week Jan 2023")

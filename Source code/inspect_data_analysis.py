@@ -1,131 +1,93 @@
 import pandas as pd
+import numpy as np
 import matplotlib.pyplot as plt
-from pathlib import Path
 
-# Auto-find CSV in Data folder
-data_dir = Path("C:/Users/Zilla/Downloads/Cologne_Dispatch_Project/Data")
-files = list(data_dir.glob("*.csv"))
-print("Found files in Data:")
-for f in files:
-    print(" -", f.name)
+# Load master residual table from residual_load.py
+df = pd.read_csv("cologne_residual_both_systems.csv", index_col=0, parse_dates=True)
 
-# Use your 2023 processed file if present, else biggest CSV
-target = [f for f in files if "2023" in f.name and "cologne" not in f.name.lower()]
-if target:
-    csv_path = target[0]
-else:
-    csv_path = max(files, key=lambda p: p.stat().st_size)
-print(f"\nUsing: {csv_path.name}")
+# 1. Validation error, synthetic residual minus real residual, hour by hour
+# Positive error = synthetic overestimates backup need that hour
+# Note timing mismatch: synthetic weather not same day as real weather,
+# hourly error large even if annual distribution similar. Interpret carefully.
+error = df["residual_syn"] - df["residual_real"]
+bias = error.mean()
+mae = error.abs().mean()
+rmse = np.sqrt((error**2).mean())
+corr = df["residual_syn"].corr(df["residual_real"])
 
-# Read - try comma, then semicolon
-try:
-    df = pd.read_csv(csv_path, sep=",", encoding="utf-8-sig")
-    if len(df.columns) == 1:
-        raise ValueError("1 column")
-except Exception:
-    df = pd.read_csv(csv_path, sep=";", encoding="latin1")
+print("=== SYNTHETIC vs REAL RESIDUAL VALIDATION ===")
+print(f"Bias, mean error: {bias:.1f} MW")
+print(f"MAE:              {mae:.1f} MW")
+print(f"RMSE:             {rmse:.1f} MW")
+print(f"Correlation:      {corr:.3f}")
+print()
 
-df.columns = [c.strip().lstrip("\ufeff").strip() for c in df.columns]
-print("Columns:", df.columns.tolist())
-print(df.head(2).to_string())
+# 2. Percentile table, distribution comparison, timing independent
+# P99 = residual exceeded only 1% of hours, approx 88 hours
+# P50 = median, P1 = low residual exceeded 99% of hours
+percentiles = [0, 1, 5, 25, 50, 75, 90, 95, 99, 100]
+table = pd.DataFrame({
+    "Synthetic MW": np.percentile(df["residual_syn"], percentiles),
+    "Real MW": np.percentile(df["residual_real"], percentiles),
+}, index=[f"P{p}" for p in percentiles])
+table["Difference MW"] = table["Synthetic MW"] - table["Real MW"]
+print(table.round(1))
+print()
 
-# Find load column
-if "grid_load_mwh" in df.columns:
-    cons_col = "grid_load_mwh"
-elif any(c.startswith("Netzlast [MWh]") for c in df.columns):
-    cons_col = [c for c in df.columns if c.startswith("Netzlast [MWh]")][0]
-else:
-    cons_col = df.columns[3]
-print("Using load column:", cons_col)
+# 3. Ramp rate, residual change from previous hour
+# Positive ramp = backup must increase output, negative = decrease
+# Absolute ramp = flexibility requirement regardless direction
+df["ramp_real"] = df["residual_real"].diff()
+df["ramp_syn"] = df["residual_syn"].diff()
+for label, col in [("Synthetic", "ramp_syn"), ("Real", "ramp_real")]:
+    print(f"{label} ramp: max up {df[col].max():.1f} MW/h, "
+          f"max down {df[col].min():.1f} MW/h, "
+          f"mean abs {df[col].abs().mean():.1f} MW/h, "
+          f"P99 abs {np.percentile(df[col].abs().dropna(), 99):.1f} MW/h")
+print()
 
-# Fix German numbers if needed
-s = df[cons_col].astype(str)
-if s.str.contains(",").any():
-    df["germany_mw"] = pd.to_numeric(s.str.replace(".", "", regex=False).str.replace(",", ".", regex=False), errors="coerce")
-else:
-    df["germany_mw"] = pd.to_numeric(df[cons_col], errors="coerce")
+# 4. Correlation complementarity, real system
+# Negative wind-solar correlation = they balance each other
+print("=== REAL SYSTEM CORRELATIONS ===")
+print(f"Wind vs Demand:  {df['wind_real'].corr(df['demand_direct']):.3f}")
+print(f"Solar vs Demand: {df['solar_real'].corr(df['demand_direct']):.3f}")
+print(f"Wind vs Solar:   {df['wind_real'].corr(df['solar_real']):.3f}")
 
-# Datetime - use UTC column (clean ISO), convert to Berlin
-if "interval_start_utc" in df.columns:
-    df["datetime"] = pd.to_datetime(df["interval_start_utc"], utc=True).dt.tz_convert("Europe/Berlin").dt.tz_localize(None)
-elif "interval_start_local" in df.columns:
-    df["datetime"] = pd.to_datetime(df["interval_start_local"], format="%d.%m.%Y %H:%M", dayfirst=True)
-elif "Datum von" in df.columns:
-    df["datetime"] = pd.to_datetime(df["Datum von"], format="%d.%m.%Y %H:%M", dayfirst=True)
-else:
-    df["datetime"] = pd.to_datetime(df.iloc[:, 0], dayfirst=True)
+# 5. Heatmap data, average real residual by month and hour
+# Rows month 1-12, columns hour 0-23, cell = mean MW that month-hour
+heatmap = df.groupby([df.index.month, df.index.hour])["residual_real"].mean().unstack()
 
-df = df.sort_values("datetime").reset_index(drop=True)
+fig, axes = plt.subplots(2, 1, figsize=(10, 9), constrained_layout=True)
+fig.suptitle("Cologne Residual Analysis: Validation and Seasonal-Diurnal Pattern",
+             fontweight="bold", fontsize=13)
 
-# Keep only 2023 Berlin time - file has 1 extra row from 31.12.2022 UTC
-df = df[df["datetime"].dt.year == 2023].reset_index(drop=True)
-
-df["hour"] = df["datetime"].dt.hour
-df["weekday"] = df["datetime"].dt.weekday
-df["month"] = df["datetime"].dt.month
-
-total = df["germany_mw"].sum()
-avg = df["germany_mw"].mean()
-print(f"\nRows: {len(df)}")
-print(f"Period: {df['datetime'].min()} to {df['datetime'].max()}")
-print(f"Total Germany: {total:,.0f} MWh = {total/1:.0f} GWh")
-print(f"Average Germany: {avg:,.1f} MW")
-print(f"Min Germany: {df['germany_mw'].min():,.0f} MW at {df.loc[df['germany_mw'].idxmin(), 'datetime']}")
-print(f"Max Germany: {df['germany_mw'].max():,.0f} MW at {df.loc[df['germany_mw'].idxmax(), 'datetime']}")
-
-# Cologne scaling - only if full year
-if len(df) == 8760:
-    E_cologne_target = 5_800_000
-    k = E_cologne_target / total
-    print(f"\nFULL YEAR OK - k = {k:.5f} = {k*100:.3f}%")
-else:
-    print(f"\nWARNING: {len(df)} hours, not 8760")
-    k = 0.01265
-
-df["cologne_mw"] = df["germany_mw"] * k
-cologne_avg = avg * k
-print(f"Cologne Avg: {cologne_avg:.1f} MW")
-print(f"Cologne Min: {df['cologne_mw'].min():.0f} MW")
-print(f"Cologne Max: {df['cologne_mw'].max():.0f} MW")
-print(f"Cologne Total: {df['cologne_mw'].sum()/1e6:.0f} GWh")
-
-daily = df.groupby("hour")["germany_mw"].mean() / avg
-weekly = df.groupby("weekday")["germany_mw"].mean() / avg
-monthly = df.groupby("month")["germany_mw"].mean() / avg
-print("\nDAILY:", [round(x, 3) for x in daily.values])
-print("WEEKLY Mon-Sun:", [round(x, 3) for x in weekly.values])
-print("MONTHLY Jan-Dec:", [round(x, 3) for x in monthly.values])
-
-out_dir = Path("C:/Users/Zilla/Downloads/Cologne_Dispatch_Project")
-daily.to_csv(out_dir / "factors_daily.csv")
-weekly.to_csv(out_dir / "factors_weekly.csv")
-monthly.to_csv(out_dir / "factors_monthly.csv")
-df.to_csv(out_dir / "cologne_hourly_2023.csv", index=False)
-print("\nSaved: cologne_hourly_2023.csv + factors_*.csv")
-
-# Plots
-fig, axes = plt.subplots(3, 1, figsize=(10, 9))
-axes[0].plot(daily.index, daily.values * cologne_avg, marker="o")
-axes[0].set_title("Cologne - Average Daily Profile 2023")
-axes[0].set_xlabel("Hour")
-axes[0].set_ylabel("MW")
+# Panel (a): Scatter synthetic vs real residual, diagonal = perfect
+# Dense cloud spread shows hourly timing mismatch
+axes[0].scatter(df["residual_real"], df["residual_syn"],
+                s=4, alpha=0.25, color="teal")
+axes[0].plot([0, 1000], [0, 1000], color="red", linestyle="--",
+             linewidth=1.5, label="Perfect agreement")
+axes[0].set_title("(a) Hourly Residual: Synthetic vs Real", loc="left")
+axes[0].set_xlabel("Residual Real (MW)")
+axes[0].set_ylabel("Residual Synthetic (MW)")
+axes[0].set_xlim(0, 1000)
+axes[0].set_ylim(0, 1000)
 axes[0].grid(True, alpha=0.3)
-axes[0].axhline(cologne_avg, color="red", linestyle="--", label=f"Avg {cologne_avg:.0f} MW")
-axes[0].legend()
+axes[0].legend(loc="upper left")
 
-days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-axes[1].bar(days, weekly.values * cologne_avg)
-axes[1].set_title("Cologne - Average by Weekday 2023")
-axes[1].set_ylabel("MW")
-axes[1].grid(True, axis="y", alpha=0.3)
+# Panel (b): Heatmap month x hour average real residual
+# Dark/red high residual winter evening, light low summer midday expected
+months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+image = axes[1].imshow(heatmap.values, aspect="auto", cmap="YlOrRd",
+                       vmin=300, vmax=800)
+axes[1].set_title("(b) Average Real Residual by Month and Hour", loc="left")
+axes[1].set_xlabel("Hour of Day")
+axes[1].set_ylabel("Month")
+axes[1].set_xticks(range(0, 24))
+axes[1].set_yticks(range(12))
+axes[1].set_yticklabels(months)
+fig.colorbar(image, ax=axes[1], label="Residual Load (MW)")
 
-months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-axes[2].bar([months[i-1] for i in monthly.index], monthly.values * cologne_avg)
-axes[2].set_title("Cologne - Average by Month 2023")
-axes[2].set_ylabel("MW")
-axes[2].grid(True, axis="y", alpha=0.3)
-
-plt.tight_layout()
-plt.savefig(out_dir / "cologne_analysis_1e.png", dpi=150)
+fig.savefig("cologne_residual_analysis_thesis.png", dpi=300, bbox_inches="tight")
 plt.show()
-print("Saved: cologne_analysis_1e.png")
