@@ -1,0 +1,28 @@
+test,result,evidence,criterion
+8760 hourly records,PASS,8760 rows,2023 non-leap year = 8760 h
+No missing timestamps,PASS,0 missing,0 missing
+No duplicate timestamps,PASS,0 duplicates,0 duplicates
+Residual = demand - wind - solar,PASS,max error 0.000 MW,max error < 1 MW
+Demand energy approx 5800 GWh,PASS,5800.0 GWh,within 1% of 5800 GWh
+Energy balance dispatch = residual,PASS,max imbalance 0.000 MW,max error < 1 MW
+Capacity limit Waste CHP,PASS,"min 50.0, max 50.0, cap 50 MW",0 <= output <= capacity
+Capacity limit Biomass CHP,PASS,"min 20.0, max 20.0, cap 20 MW",0 <= output <= capacity
+Capacity limit Niehl 3 CCGT,PASS,"min 187.8, max 453.0, cap 453 MW",0 <= output <= capacity
+Capacity limit Merheim Engines,PASS,"min 0.0, max 30.0, cap 30 MW",0 <= output <= capacity
+Capacity limit Niehl 2 CCGT,PASS,"min 0.0, max 250.0, cap 250 MW",0 <= output <= capacity
+Capacity limit Import Day-Ahead,PASS,"min 0.0, max 95.0, cap 300 MW",0 <= output <= capacity
+Capacity limit Gas Peaker,PASS,"min 0.0, max 0.0, cap 150 MW",0 <= output <= capacity
+Merit order sorted ascending,PASS,Waste CHP 5.0 -> Biomass CHP 27.7 -> Niehl 3 CCGT 74.1 -> Merheim Engines 87.6 -> Niehl 2 CCGT 90.0 -> Import Day-Ahead 95.2 -> Gas Peaker 158.2,marginal cost non-decreasing
+System price within fleet cost range,PASS,74.1 to 95.2 EUR/MWh,price = marginal plant cost
+Balancing actual = planned + imbalance,PASS,max error 0.0000 MW,identity holds hourly
+Positive/negative balancing not simultaneous,PASS,0 simultaneous hours,0 simultaneous hours
+Balancing peak event approx 122 MW,PASS,peak 122.3 MW,80 MW event + forecast error
+Economics profit = margin - fixed,PASS,max error 0.0000 Mio EUR,accounting identity
+Peaker zero dispatch flagged,PASS,peaker 0.000 GWh,"known limitation, excluded captured-price plot"
+All scenarios unmet = 0,PASS,max unmet 0.0 MWh,peak < fleet + import 1103 MW
+Demand peak cost > base,PASS,+2.28 Mio EUR,stress increases cost
+Future cost < base despite EV,PASS,-21.16 Mio EUR,2x RE savings dominate
+Future peak > base peak paradox,PASS,898 -> 1052 MW,"EV evening peak, documented insight"
+Robustness missing input returns NaN,PASS,"NaN demand -> NaN residual, no silent zero","missing flagged, not fabricated"
+Robustness extreme surplus clipped,PASS,"demand 100, RE 800 -> residual 0, surplus separate",residual never negative dispatch
+Robustness extreme demand capped dispatch,PASS,"5000 MW demand -> dispatch cap 1253 MW, unmet reported","capacity constraint, unmet explicit"

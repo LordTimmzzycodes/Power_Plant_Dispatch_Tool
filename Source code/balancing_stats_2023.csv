@@ -1,0 +1,9 @@
+metric,value
+residual_mean_MW,562.5873515245647
+residual_std_MW,117.08994823905613
+residual_max_MW,897.9803093271552
+ramp_mean_abs_MW_h,26.062310543072137
+ramp_std_MW_h,33.59623242711763
+ramp_max_up_MW_h,136.4188325261464
+ramp_max_down_MW_h,-152.7729036011449
+reserve_99pct_MW,93.65057155603844

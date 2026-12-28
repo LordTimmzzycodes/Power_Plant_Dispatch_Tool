@@ -1,0 +1,5 @@
+scenario,residual_GWh,peak_MW,surplus_GWh,surplus_h,unmet_MWh,cost_Mio_EUR,mean_price_EUR_MWh,import_GWh,peaker_hours,co2_kt,ramp99_MW_h,cost_delta_Mio_EUR
+1. Base 2023,4928.3,898.0,0.0,0,0.0,336.25,83.7,7.0,0,1538.4,93.7,0.0
+2. Demand Peak +20% Jan,4953.2,1016.1,0.0,0,0.0,338.53,83.79,16.2,0,1544.5,94.2,2.2799999999999727
+3. Low PV -80% Jul,4932.5,898.0,0.0,0,0.0,336.62,83.7,7.0,0,1540.0,93.3,0.37000000000000455
+4. Future RE+EV+Batt,4643.4,1051.9,0.0,0,0.0,315.09,82.27,29.7,0,1427.5,156.1,-21.160000000000025

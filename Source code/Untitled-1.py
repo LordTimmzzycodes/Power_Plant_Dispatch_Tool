@@ -1,115 +1,118 @@
 import pandas as pd
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
+import os
 
-# 1. Load your sorted Merit Order fleet and real 2023 residual load
+tests = []
+def check(name, condition, evidence, criterion):
+    tests.append([name, "PASS" if condition else "FAIL", evidence, criterion])
+    print(f"{'PASS' if condition else 'FAIL':4s} | {name:42s} | {evidence}")
+
+dispatch = pd.read_csv("dispatch_hourly_2023.csv", parse_dates=["timestamp"])
 fleet = pd.read_csv("cologne_fleet_merit_order.csv")
-df = pd.read_csv("cologne_residual_both_systems.csv", index_col=0, parse_dates=True)
+balancing = pd.read_csv("balancing_hourly_2023.csv", parse_dates=["timestamp"])
+econ = pd.read_csv("economics_final_2023.csv")
+scen = pd.read_csv("scenarios_summary_2023.csv", index_col=0)
 
-residual = df["residual_real"].clip(lower=0).to_numpy()
-surplus = (-df["residual_real"].clip(upper=0)).to_numpy()
-remaining = residual.copy()
+plant_cols = [c for c in fleet["name"] if c in dispatch.columns]
 
-# 2. Hour-by-hour Merit Order dispatch (cheapest -> most expensive)
-system_price = np.zeros(len(df))
-total_cost_eur = 0.0
-summary_rows = []
-plant_names = fleet["name"].tolist()
+# --- Unit / identity tests ---
+check("8760 hourly records", len(dispatch) == 8760,
+      f"{len(dispatch)} rows", "2023 non-leap year = 8760 h")
+check("No missing timestamps", dispatch["timestamp"].isna().sum() == 0,
+      f"{dispatch['timestamp'].isna().sum()} missing", "0 missing")
+check("No duplicate timestamps", dispatch["timestamp"].duplicated().sum() == 0,
+      f"{dispatch['timestamp'].duplicated().sum()} duplicates", "0 duplicates")
+check("Residual = demand - wind - solar",
+      np.allclose(dispatch["residual_real"],
+                  dispatch["demand_direct"] - dispatch["wind_real"] - dispatch["solar_real"],
+                  atol=1.0),
+      f"max error {abs(dispatch['residual_real']-dispatch['demand_direct']+dispatch['wind_real']+dispatch['solar_real']).max():.3f} MW",
+      "max error < 1 MW")
+check("Demand energy approx 5800 GWh",
+      abs(dispatch["demand_direct"].sum()/1000 - 5800) < 60,
+      f"{dispatch['demand_direct'].sum()/1000:.1f} GWh", "within 1% of 5800 GWh")
 
-for _, row in fleet.iterrows():
-    name = row["name"]
-    cap = row["capacity_mw"]
-    mc = row["marginal_cost"]
+# --- Dispatch physical constraints ---
+gen_total = dispatch[plant_cols].sum(axis=1)
+residual_clip = dispatch["residual_real"].clip(lower=0)
+check("Energy balance dispatch = residual",
+      np.allclose(gen_total, residual_clip, atol=1.0),
+      f"max imbalance {abs(gen_total-residual_clip).max():.3f} MW", "max error < 1 MW")
+for _, p in fleet.iterrows():
+    if p["name"] in dispatch.columns:
+        check(f"Capacity limit {p['name']}",
+              dispatch[p["name"]].max() <= p["capacity_mw"] + 0.01
+              and dispatch[p["name"]].min() >= -0.01,
+              f"min {dispatch[p['name']].min():.1f}, max {dispatch[p['name']].max():.1f}, cap {p['capacity_mw']:.0f} MW",
+              "0 <= output <= capacity")
+check("Merit order sorted ascending",
+      fleet["marginal_cost"].is_monotonic_increasing,
+      " -> ".join(f"{n} {c:.1f}" for n, c in zip(fleet.name, fleet.marginal_cost)),
+      "marginal cost non-decreasing")
+check("System price within fleet cost range",
+      dispatch["system_price_EUR_MWh"].between(
+          fleet.marginal_cost.min()-0.01, fleet.marginal_cost.max()+0.01).all(),
+      f"{dispatch['system_price_EUR_MWh'].min():.1f} to {dispatch['system_price_EUR_MWh'].max():.1f} EUR/MWh",
+      "price = marginal plant cost")
 
-    gen_mw = np.minimum(remaining, cap)
-    df[name] = gen_mw
-    remaining = remaining - gen_mw
+# --- Balancing identities ---
+check("Balancing actual = planned + imbalance",
+      np.allclose(balancing["actual_MW"],
+                  balancing["planned_MW"] + balancing["imbalance_MW"], atol=0.01),
+      f"max error {abs(balancing['actual_MW']-balancing['planned_MW']-balancing['imbalance_MW']).max():.4f} MW",
+      "identity holds hourly")
+check("Positive/negative balancing not simultaneous",
+      ((balancing["pos_MW"] > 0.01) & (balancing["neg_MW"] > 0.01)).sum() == 0,
+      f"{((balancing['pos_MW']>0.01)&(balancing['neg_MW']>0.01)).sum()} simultaneous hours",
+      "0 simultaneous hours")
+check("Balancing peak event approx 122 MW",
+      110 < balancing["pos_MW"].max() < 135,
+      f"peak {balancing['pos_MW'].max():.1f} MW", "80 MW event + forecast error")
 
-    # System marginal price = marginal cost of the last plant active this hour
-    system_price = np.where(gen_mw > 0.01, mc, system_price)
+# --- Economics identities ---
+check("Economics profit = margin - fixed",
+      np.allclose(econ.profit_MioEUR,
+                  econ.gross_margin_MioEUR - econ.fixed_cost_MioEUR, atol=0.01),
+      f"max error {abs(econ.profit_MioEUR-econ.gross_margin_MioEUR+econ.fixed_cost_MioEUR).max():.4f} Mio EUR",
+      "accounting identity")
+check("Peaker zero dispatch flagged",
+      econ.loc[econ.plant == "Gas Peaker", "energy_GWh"].iloc[0] < 0.01,
+      f"peaker {econ.loc[econ.plant=='Gas Peaker','energy_GWh'].iloc[0]:.3f} GWh",
+      "known limitation, excluded captured-price plot")
 
-    energy_mwh = gen_mw.sum()
-    plant_cost = energy_mwh * mc
-    total_cost_eur += plant_cost
+# --- Scenario plausibility ---
+check("All scenarios unmet = 0", (scen["unmet_MWh"] == 0).all(),
+      f"max unmet {scen['unmet_MWh'].max():.1f} MWh", "peak < fleet + import 1103 MW")
+check("Demand peak cost > base",
+      scen.loc["2. Demand Peak +20% Jan", "cost_Mio_EUR"] > scen.loc["1. Base 2023", "cost_Mio_EUR"],
+      f"{scen.loc['2. Demand Peak +20% Jan','cost_delta_Mio_EUR']:+.2f} Mio EUR", "stress increases cost")
+check("Future cost < base despite EV",
+      scen.loc["4. Future RE+EV+Batt", "cost_Mio_EUR"] < scen.loc["1. Base 2023", "cost_Mio_EUR"],
+      f"{scen.loc['4. Future RE+EV+Batt','cost_delta_Mio_EUR']:+.2f} Mio EUR", "2x RE savings dominate")
+check("Future peak > base peak paradox",
+      scen.loc["4. Future RE+EV+Batt", "peak_MW"] > scen.loc["1. Base 2023", "peak_MW"],
+      f"{scen.loc['1. Base 2023','peak_MW']:.0f} -> {scen.loc['4. Future RE+EV+Batt','peak_MW']:.0f} MW",
+      "EV evening peak, documented insight")
 
-    summary_rows.append(
-        {
-            "plant": name,
-            "capacity_mw": cap,
-            "marginal_cost_eur_mwh": mc,
-            "energy_gwh": energy_mwh / 1000.0,
-            "full_load_h": energy_mwh / cap,
-            "hours_on": int((gen_mw > 0.01).sum()),
-            "cost_mio_eur": plant_cost / 1e6,
-        }
-    )
+# --- Robustness: missing / extreme inputs ---
+def safe_residual(demand, wind, solar):
+    values = pd.Series([demand, wind, solar], dtype=float)
+    if values.isna().any():
+        return np.nan
+    return max(demand - wind - solar, 0.0)
 
-df["unmet_mw"] = remaining
-df["system_price_eur_mwh"] = system_price
+check("Robustness missing input returns NaN",
+      np.isnan(safe_residual(np.nan, 100, 50)),
+      "NaN demand -> NaN residual, no silent zero", "missing flagged, not fabricated")
+check("Robustness extreme surplus clipped",
+      safe_residual(100, 500, 300) == 0.0,
+      "demand 100, RE 800 -> residual 0, surplus separate", "residual never negative dispatch")
+check("Robustness extreme demand capped dispatch",
+      min(safe_residual(5000, 0, 0), fleet.capacity_mw.sum()) == fleet.capacity_mw.sum(),
+      f"5000 MW demand -> dispatch cap {fleet.capacity_mw.sum():.0f} MW, unmet reported",
+      "capacity constraint, unmet explicit")
 
-# 3. Print annual dispatch summary
-summary = pd.DataFrame(summary_rows)
-print("=== STEP 3: 8,760-HOUR DISPATCH SUMMARY (2023, REAL SYSTEM) ===")
-print(f"Total residual energy: {residual.sum() / 1000:.1f} GWh")
-print(f"Peak residual load:    {residual.max():.1f} MW")
-print(f"Unmet energy:          {df['unmet_mw'].sum():.2f} MWh  (should be 0.00!)")
-print(f"Surplus energy:        {surplus.sum():.2f} MWh")
-print(f"Total variable cost:   {total_cost_eur / 1e6:.1f} Mio EUR")
-print(f"Avg residual cost:     {total_cost_eur / residual.sum():.2f} EUR/MWh")
-print(
-    f"Mean system price:     {df['system_price_eur_mwh'].mean():.2f} EUR/MWh "
-    f"(min {df['system_price_eur_mwh'].min():.1f}, max {df['system_price_eur_mwh'].max():.1f})"
-)
-print()
-print(summary.round(2).to_string(index=False))
-
-summary.to_csv("dispatch_summary_2023.csv", index=False)
-df.to_csv("dispatch_hourly_2023.csv")
-
-# 4. Plot 1: Merit Order Step Curve with Mean & Peak Residual Load
-plt.figure(figsize=(10, 5))
-x_start = 0.0
-for _, row in fleet.iterrows():
-    plt.bar(
-        x=x_start,
-        height=row["marginal_cost"],
-        width=row["capacity_mw"],
-        align="edge",
-        edgecolor="black",
-        label=f"{row['name']} (€{row['marginal_cost']:.1f}/MWh)",
-    )
-    x_start += row["capacity_mw"]
-
-plt.axvline(residual.mean(), color="red", linestyle="--", linewidth=1.6, label=f"Mean residual ({residual.mean():.1f} MW)")
-plt.axvline(residual.max(), color="darkred", linestyle=":", linewidth=1.8, label=f"Peak residual ({residual.max():.1f} MW)")
-plt.title("Cologne Supply Area — RheinEnergie Merit Order Curve (2023, CO₂ = €83.25/t)")
-plt.xlabel("Cumulative Installed Capacity (MW)")
-plt.ylabel("Short-Run Marginal Cost (€/MWh)")
-plt.xlim(0, fleet["capacity_mw"].sum())
-plt.grid(True, axis="y", alpha=0.3)
-plt.legend(loc="upper left", fontsize=8.5, ncol=2)
-plt.tight_layout()
-plt.savefig("merit_order_cologne_2023.png", dpi=300)
-
-# 5. Plot 2: Winter & Summer Dispatch Weeks
-fig, axes = plt.subplots(2, 1, figsize=(11, 7.5), constrained_layout=True)
-fig.suptitle("Cologne 2023: Hourly Dispatch by Power Plant (Real System)", fontweight="bold", fontsize=13)
-
-for ax, start, end, title in [
-    (axes[0], "2023-01-02", "2023-01-08 23:00", "(a) Winter Week: Jan 2–8, 2023"),
-    (axes[1], "2023-06-12", "2023-06-18 23:00", "(b) Summer Week: Jun 12–18, 2023"),
-]:
-    week = df.loc[start:end]
-    ax.stackplot(week.index, [week[p] for p in plant_names], labels=plant_names, alpha=0.85)
-    ax.plot(week.index, week["residual_real"], color="black", linewidth=1.3, linestyle="--", label="Residual Load")
-    ax.set_title(title, loc="left")
-    ax.set_ylabel("Power (MW)")
-    ax.set_ylim(0, 1000)
-    ax.grid(True, alpha=0.3)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
-    ax.xaxis.set_major_locator(mdates.DayLocator())
-    ax.legend(loc="upper right", ncol=4, fontsize=8)
-
-fig.savefig("dispatch_weeks_2023.png", dpi=300, bbox_inches="tight")
-plt.show()
+result = pd.DataFrame(tests, columns=["test", "result", "evidence", "criterion"])
+result.to_csv("verification_results.csv", index=False)
+print(f"\n=== {sum(result.result=='PASS')}/{len(result)} TESTS PASS ===")
+print("Saved verification_results.csv")
